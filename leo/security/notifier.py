@@ -75,6 +75,7 @@ REQUESTED_TOPIC = "approval.requested"
 # An approval nobody answered must end in an explicit operator-visible message,
 # not a card that quietly ages out while the turn stalls.
 EXPIRED_TOPIC = "approval.expired"
+RESOLVED_TOPIC = "approval.resolved"
 # A shell/desktop banner is a notification, never a card presentation or proof
 # that the human can answer. The event carries bounded copy and no authority.
 SCHEDULE_NOTIFICATION_TOPIC = "schedule.notification"
@@ -217,6 +218,7 @@ class ApprovalNotifier:
             self.events.subscribe(REQUESTED_TOPIC, self._on_requested)
             self.events.subscribe("approval.presentation_failed", self._on_requested)
             self.events.subscribe(EXPIRED_TOPIC, self._on_expired)
+            self.events.subscribe(RESOLVED_TOPIC, self._on_resolved)
             for topic in REVIEW_TOPICS:
                 self.events.subscribe(topic, self._on_review)
             self._subscribed = True
@@ -232,6 +234,7 @@ class ApprovalNotifier:
             self.events.unsubscribe(REQUESTED_TOPIC, self._on_requested)
             self.events.unsubscribe("approval.presentation_failed", self._on_requested)
             self.events.unsubscribe(EXPIRED_TOPIC, self._on_expired)
+            self.events.unsubscribe(RESOLVED_TOPIC, self._on_resolved)
             for topic in REVIEW_TOPICS:
                 self.events.unsubscribe(topic, self._on_review)
         self._subscribed = False
@@ -370,6 +373,50 @@ class ApprovalNotifier:
             "The action was not run. Ask for it again to get a fresh card.",
         ]
         return "\n".join(lines)
+
+    async def _send_outcome_message(
+        self, channel: str, target: str, thread_id: str | None, text: str,
+    ) -> bool:
+        if self.gateway is None or not hasattr(self.gateway, "_adapter"):
+            return False
+        adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
+        if adapter is None:
+            return False
+        await self._send_notice(adapter, target, text, None, plain=True, thread_id=thread_id)
+        return True
+
+    async def reconcile_outcomes(self, *, limit: int = 50) -> int:
+        """Report terminal approval cards resolved while the process was down."""
+        resolved = self._resolved()
+        if resolved is None:
+            return 0
+        from .approval_outcome import reconcile_unreported_outcomes
+
+        operator_channel, operator_target = resolved
+        return await reconcile_unreported_outcomes(
+            self._send_outcome_message,
+            fallback_destination=(operator_channel, operator_target, None),
+            limit=limit,
+        )
+
+    async def _on_resolved(self, event: Event) -> None:
+        """Post one follow-up outcome message when a card resolves or expires."""
+        resolved = self._resolved()
+        if resolved is None:
+            return
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        approval_id = str(payload.get("approval_id") or "").strip()
+        status = str(payload.get("status") or "").strip().lower()
+        if not approval_id or status not in {"approved", "denied", "expired"}:
+            return
+        from .approval_outcome import report_approval_outcome
+
+        operator_channel, operator_target = resolved
+        await report_approval_outcome(
+            approval_id,
+            self._send_outcome_message,
+            fallback_destination=(operator_channel, operator_target, None),
+        )
 
     async def _on_expired(self, event: Event) -> None:
         """Announce a timed-out card; this handler never resolves anything."""
