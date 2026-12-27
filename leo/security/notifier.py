@@ -146,6 +146,7 @@ class ApprovalNotifier:
         # it never carries decision buttons and never records presentation.
         self.notify_only = notify_only
         self._subscribed = False
+        self._outcome_subscribed = False
         self._sent = 0
         self._failed = 0
         self._skipped = 0
@@ -211,18 +212,28 @@ class ApprovalNotifier:
         if self.events is None:
             _LOG.warning("approval notifier has no event bus")
             return False
-        if self._resolved() is None:
-            _LOG.info("approval notifications disabled or incomplete; not subscribing")
+        foreign = self._foreign_database()
+        if foreign is not None:
+            _LOG.info(f"approval notifications suppressed: {foreign}")
+            return False
+        if not self._outcome_subscribed:
+            self.events.subscribe(EXPIRED_TOPIC, self._on_expired)
+            self.events.subscribe(RESOLVED_TOPIC, self._on_resolved)
+            self._outcome_subscribed = True
+        resolved = self._resolved()
+        if resolved is None:
+            _LOG.info(
+                "approval notifications disabled or incomplete; "
+                "outcome follow-ups enabled for origin chats only"
+            )
             return False
         if not self._subscribed:
             self.events.subscribe(REQUESTED_TOPIC, self._on_requested)
             self.events.subscribe("approval.presentation_failed", self._on_requested)
-            self.events.subscribe(EXPIRED_TOPIC, self._on_expired)
-            self.events.subscribe(RESOLVED_TOPIC, self._on_resolved)
             for topic in REVIEW_TOPICS:
                 self.events.subscribe(topic, self._on_review)
             self._subscribed = True
-            channel, target = self._resolved()  # type: ignore[misc]
+            channel, target = resolved
             _LOG.info(
                 "approval notifications enabled",
                 extra={"channel": channel, "target": target},
@@ -230,14 +241,17 @@ class ApprovalNotifier:
         return True
 
     def stop(self) -> None:
-        if self._subscribed and self.events is not None:
-            self.events.unsubscribe(REQUESTED_TOPIC, self._on_requested)
-            self.events.unsubscribe("approval.presentation_failed", self._on_requested)
-            self.events.unsubscribe(EXPIRED_TOPIC, self._on_expired)
-            self.events.unsubscribe(RESOLVED_TOPIC, self._on_resolved)
-            for topic in REVIEW_TOPICS:
-                self.events.unsubscribe(topic, self._on_review)
+        if self.events is not None:
+            if self._subscribed:
+                self.events.unsubscribe(REQUESTED_TOPIC, self._on_requested)
+                self.events.unsubscribe("approval.presentation_failed", self._on_requested)
+                for topic in REVIEW_TOPICS:
+                    self.events.unsubscribe(topic, self._on_review)
+            if self._outcome_subscribed:
+                self.events.unsubscribe(EXPIRED_TOPIC, self._on_expired)
+                self.events.unsubscribe(RESOLVED_TOPIC, self._on_resolved)
         self._subscribed = False
+        self._outcome_subscribed = False
 
     # -- rendering ---------------------------------------------------------
     def _answerable(self, channel: str | None = None) -> bool:
@@ -385,49 +399,54 @@ class ApprovalNotifier:
         await self._send_notice(adapter, target, text, None, plain=True, thread_id=thread_id)
         return True
 
-    async def reconcile_outcomes(self, *, limit: int = 50) -> int:
+    async def reconcile_outcomes(self, *, resolved_after: str | None = None, limit: int = 50) -> int:
         """Report terminal approval cards resolved while the process was down."""
-        resolved = self._resolved()
-        if resolved is None:
+        if self._foreign_database() is not None:
             return 0
+        resolved = self._resolved()
+        fallback = (resolved[0], resolved[1], None) if resolved is not None else None
         from .approval_outcome import reconcile_unreported_outcomes
 
-        operator_channel, operator_target = resolved
         return await reconcile_unreported_outcomes(
             self._send_outcome_message,
-            fallback_destination=(operator_channel, operator_target, None),
+            fallback_destination=fallback,
+            resolved_after=resolved_after,
             limit=limit,
         )
 
     async def _on_resolved(self, event: Event) -> None:
-        """Post one follow-up outcome message when a card resolves or expires."""
-        resolved = self._resolved()
-        if resolved is None:
+        """Post one follow-up outcome message when a card is approved or denied.
+
+        Expiry is handled by ``_on_expired`` (which shares the same durable
+        ``outcome_reported_at`` claim so each expiry sends at most one message).
+        """
+        if self._foreign_database() is not None:
             return
         payload = event.payload if isinstance(event.payload, dict) else {}
         approval_id = str(payload.get("approval_id") or "").strip()
         status = str(payload.get("status") or "").strip().lower()
-        if not approval_id or status not in {"approved", "denied", "expired"}:
+        if not approval_id or status not in {"approved", "consumed", "denied"}:
             return
+        resolved = self._resolved()
+        fallback = (resolved[0], resolved[1], None) if resolved is not None else None
         from .approval_outcome import report_approval_outcome
 
-        operator_channel, operator_target = resolved
         await report_approval_outcome(
             approval_id,
             self._send_outcome_message,
-            fallback_destination=(operator_channel, operator_target, None),
+            fallback_destination=fallback,
         )
 
     async def _on_expired(self, event: Event) -> None:
-        """Announce a timed-out card; this handler never resolves anything."""
+        """Announce a timed-out card once; this handler never resolves anything."""
         import json
 
         from .. import db  # local import: the notifier is imported before db
+        from .approval_outcome import claim_outcome_report, release_outcome_claim
 
-        resolved = self._resolved()
-        if resolved is None:
+        if self._foreign_database() is not None:
             return
-        operator_channel, operator_target = resolved
+        resolved = self._resolved()
         payload = event.payload if isinstance(event.payload, dict) else {}
         text = self._expired_message(payload)
         origin_channel = str(payload.get("origin_channel") or "").strip()
@@ -444,6 +463,7 @@ class ApprovalNotifier:
         telegram_message = ""
         delivered_target = ""
         presented_surface = ""
+        claimed = False
         if approval_id:
             try:
                 row = await db.fetchone(
@@ -453,6 +473,16 @@ class ApprovalNotifier:
             except Exception:  # noqa: BLE001 - a lookup must not stop the notice
                 row = None
             if row is not None:
+                try:
+                    won = await claim_outcome_report(approval_id, require_terminal=False)
+                except Exception:  # noqa: BLE001 - claim failure must not block expiry notice
+                    won = None
+                    claimed = False
+                else:
+                    if won is None:
+                        # Already reported/claimed by another expiry handler or restart.
+                        return
+                    claimed = True
                 try:
                     metadata = json.loads(row["metadata"] or "{}")
                 except (TypeError, ValueError):
@@ -471,13 +501,22 @@ class ApprovalNotifier:
             # The chat that saw the ask should also see that it lapsed, even
             # when it cannot carry buttons.
             destinations.append((origin_channel, origin_target, origin_thread))
-        if (operator_channel, operator_target) not in {
-            (item[0], item[1]) for item in destinations
-        }:
-            destinations.append((operator_channel, operator_target, None))
+        if resolved is not None:
+            operator_channel, operator_target = resolved
+            if (operator_channel, operator_target) not in {
+                (item[0], item[1]) for item in destinations
+            }:
+                destinations.append((operator_channel, operator_target, None))
+        if not destinations:
+            if claimed:
+                await release_outcome_claim(approval_id)
+            return
+        delivered_any = False
         for channel, target, thread_id in destinations:
             try:
                 adapter = self.gateway._adapter(channel)  # noqa: SLF001 - same package
+                if adapter is None:
+                    continue
                 if channel == "telegram" and target == origin_target and telegram_message:
                     try:
                         from .approval_cards import card_from_row, schedule_terminal_text
@@ -490,6 +529,7 @@ class ApprovalNotifier:
                                 target, telegram_message, terminal, {"inline_keyboard": []},
                                 plain_text=True, thread_id=thread_id,
                             ):
+                                delivered_any = True
                                 continue
                     except Exception:  # best effort, fall back to the expiry notice
                         _LOG.warning("Could not update expired Telegram approval")
@@ -497,6 +537,7 @@ class ApprovalNotifier:
                     adapter, target, text, None,
                     plain=(channel == "telegram"), thread_id=thread_id,
                 )
+                delivered_any = True
                 self._sent += 1
             except Exception as exc:  # noqa: BLE001 - an announcement must never break a turn
                 self._failed += 1
@@ -505,6 +546,8 @@ class ApprovalNotifier:
                     "approval_id": payload.get("approval_id"),
                     "error": str(exc),
                 })
+        if claimed and not delivered_any:
+            await release_outcome_claim(approval_id)
 
     # -- handler -----------------------------------------------------------
     async def _card_presented(self, approval_id: str) -> bool:

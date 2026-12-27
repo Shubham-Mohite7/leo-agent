@@ -1189,6 +1189,10 @@ class LeoApp:
             await self.permissions.recover_pending_expiries()
         except Exception as exc:  # noqa: BLE001 - housekeeping must never block startup
             self.log.warning("approval expiry recovery failed", extra={"error": type(exc).__name__})
+        try:
+            await self.approval_notifier.reconcile_outcomes()
+        except Exception as exc:  # noqa: BLE001 - housekeeping must never block startup
+            self.log.warning("approval outcome reconciliation failed", extra={"error": type(exc).__name__})
         await self.gateway.recover_stale_outbox()
 
         # Channel matrix → dashboard: statuses are honest (blocked until the
