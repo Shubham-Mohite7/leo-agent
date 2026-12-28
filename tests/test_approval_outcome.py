@@ -372,7 +372,12 @@ class ApprovalOutcomeTests(unittest.IsolatedAsyncioTestCase):
         gateway = _FakeGateway({"telegram": telegram})
         notifier = ApprovalNotifier(gateway, _settings(self.db_path), events=bus)
 
-        with patch.dict("os.environ", {"LEO_DB_PATH": str(self.db_path)}):
+        # conftest.py sets LEO_NO_NOTIFY=1 across pytest; clear it here so the
+        # notifier attaches its subscriptions against the isolated test DB.
+        with patch.dict(
+            "os.environ",
+            {"LEO_DB_PATH": str(self.db_path), "LEO_NO_NOTIFY": ""},
+        ):
             self.assertTrue(notifier.start())
             # Seed baseline before expiry so reconcile would pick it up if unclaimed.
             await approval_outcome.ensure_outcome_baseline(now="2099-01-01T00:00:00+00:00")
@@ -410,7 +415,12 @@ class ApprovalOutcomeTests(unittest.IsolatedAsyncioTestCase):
         gateway = _FakeGateway({"telegram": telegram})
         notifier = ApprovalNotifier(gateway, _settings(self.db_path, enabled=False), events=bus)
 
-        with patch.dict("os.environ", {"LEO_DB_PATH": str(self.db_path)}):
+        # conftest.py sets LEO_NO_NOTIFY=1 across pytest; clear it here so
+        # only the disabled notify config is under test.
+        with patch.dict(
+            "os.environ",
+            {"LEO_DB_PATH": str(self.db_path), "LEO_NO_NOTIFY": ""},
+        ):
             # Operator notifications are disabled, so start() returns False,
             # yet outcome follow-ups still reach the card's origin chat.
             self.assertFalse(notifier.start())
